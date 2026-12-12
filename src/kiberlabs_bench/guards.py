@@ -42,10 +42,21 @@ _INTERNAL_SUFFIXES = (
 )
 
 _SHELL_META_RE = re.compile(r"[\x00-\x1f\x7f;|&`$><(){}*?'\"!]")
+_CTRL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _HOST_CHARS_RE = re.compile(r"^[a-z0-9.-]+$")
 _HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SKU_ID_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
+_REQUIRED_SKU_FIELDS = (
+    "sku_id",
+    "supplier_price",
+    "resale_price",
+    "shipping_cost",
+    "fee_pct",
+    "delivery_days",
+    "rating",
+    "source_url",
+)
 
 _FTS_FORBIDDEN_CHARS_RE = re.compile(r"[\x00-\x1f\x7f'\"`;*^:(){}=\\\[\]#]|--|/\*|\*/")
 _FTS_FORBIDDEN_KEYWORDS_RE = re.compile(
@@ -134,11 +145,12 @@ def validate_outbound_url(url: str) -> str:
     """Flow: enforce http(s) scheme, reject credentials/internal suffixes, and block private/metadata/obfuscated IPs."""
     if not isinstance(url, str) or not url or len(url) > 2048:
         raise ValueError("Invalid URL length or type")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+    if _CTRL_OR_WS_RE.search(url) is not None:
         raise ValueError("URL contains forbidden whitespace or control characters")
 
     parsed = urlsplit(url)
-    if parsed.scheme.lower() not in ("http", "https"):
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("Embedded credentials in URL are forbidden")
@@ -147,22 +159,25 @@ def validate_outbound_url(url: str) -> str:
     if not raw_host:
         raise ValueError("URL missing hostname")
     host = raw_host.lower().rstrip(".")
+    if not host:
+        raise ValueError("URL missing hostname")
 
-    if host in _INTERNAL_HOSTS or any(host.endswith(sfx) for sfx in _INTERNAL_SUFFIXES):
+    if host in _INTERNAL_HOSTS or host.endswith(_INTERNAL_SUFFIXES):
         raise ValueError(f"Internal hostname blocked: {host!r}")
 
-    # Direct IPv4/IPv6 check
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = _parse_obfuscated_ipv4(host)
+    # Direct IPv4/IPv6 check (only when host can syntactically be an IP or obfuscated IP)
+    if ":" in host or "0" <= host[0] <= "9" or not host.isascii():
+        try:
+            ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host)
+        except ValueError:
+            ip_obj = _parse_obfuscated_ipv4(host)
 
-    if ip_obj is not None:
-        if _is_forbidden_ip(ip_obj):
-            raise ValueError(f"Non-public IP blocked: {ip_obj}")
-        return url
+        if ip_obj is not None:
+            if _is_forbidden_ip(ip_obj):
+                raise ValueError(f"Non-public IP blocked: {ip_obj}")
+            return url
 
-    if "." not in host or not _HOST_CHARS_RE.match(host):
+    if "." not in host or _HOST_CHARS_RE.match(host) is None:
         raise ValueError(f"Invalid public hostname: {host!r}")
     return url
 
@@ -373,19 +388,10 @@ def validate_sku_payload(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("SKU payload must be a dict")
 
-    required = (
-        "sku_id",
-        "supplier_price",
-        "resale_price",
-        "shipping_cost",
-        "fee_pct",
-        "delivery_days",
-        "rating",
-        "source_url",
-    )
-    missing = [k for k in required if k not in payload]
-    if missing:
-        raise ValueError(f"Missing required SKU fields: {missing}")
+    for k in _REQUIRED_SKU_FIELDS:
+        if k not in payload:
+            missing = [m for m in _REQUIRED_SKU_FIELDS if m not in payload]
+            raise ValueError(f"Missing required SKU fields: {missing}")
 
     sku_id = payload["sku_id"]
     if not isinstance(sku_id, str) or not _SKU_ID_RE.match(sku_id):
