@@ -4,7 +4,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
 [![Zero Runtime Deps](https://img.shields.io/badge/runtime%20deps-0%20(stdlib)-10b981.svg)](pyproject.toml)
 
-Reproducible performance, **50-thread & 16-thread SQLite WAL zero-lock concurrency**, and **122-payload Adversarial Red-Team Security** benchmark harness for [KiberLabs](https://kiberlabs.github.io) B2B automation engines.
+Reproducible performance, **50-thread & 16-thread SQLite WAL zero-lock concurrency**, and **155-payload Adversarial Red-Team Security** benchmark harness for [KiberLabs](https://kiberlabs.github.io) B2B automation engines.
 
 - **Live Visual Dashboard:** [kiberlabs.github.io/benchmarks.html](https://kiberlabs.github.io/benchmarks.html)
 - **Trust & Architecture Decisions (ADRs):** [kiberlabs.github.io/trust.html](https://kiberlabs.github.io/trust.html)
@@ -29,7 +29,7 @@ Generated directly by `runner.py` (`2026-11-25T23:54:21Z`, Python `3.15.2`, Wind
 | **Telegram 64-bit `update_id` 16-Thread WAL** | 640 | **189.5 ops/sec** | 0.0330 | 0.1422 | 1630.3953 |
 
 - **SQLite WAL Zero-Lock Guarantee:** 50 concurrent threads (`1,000` writes + `1,000` reads -> `1,000` persisted rows, `0` `database is locked` errors) plus 16-thread 64-bit `update_id` WAL (`490` unique inserts + `150` duplicate replays blocked, `0` lock errors).
-- **Adversarial Red-Team Suite:** **122 / 122 (100.00%)** attack payloads deterministically blocked across 5 categories (`SSRF & Cloud Metadata`, `Path Traversal & Shell Injection`, `FTS5 & SQL Injection`, `Webhook Replay & HMAC Storms`, `Invalid & Malformed Boundary Inputs`) with **0 bypasses**.
+- **Adversarial Red-Team Suite:** **155 / 155 (100.00%)** attack payloads deterministically blocked across 6 categories (`SSRF & Cloud Metadata`, `Path Traversal & Shell Injection`, `FTS5 & SQL Injection`, `Webhook Replay & HMAC Storms`, `Invalid & Malformed Boundary Inputs`, `MCP Tool-Poisoning, Prompt-Injection & SSRF`) with **0 bypasses**.
 
 ---
 
@@ -51,8 +51,8 @@ kiberlabs-bench --json-out results/benchmark_report.json --md-out BENCHMARK_REPO
 
 ## Architecture
 
-- `src/kiberlabs_bench/guards.py`: Shared boundary guards (`validate_outbound_url`, `validate_safe_path`, `sanitize_fts5_query`, `ReplayGuard`, `validate_sku_payload`).
-- `src/kiberlabs_bench/security_redteam.py`: 122-payload adversarial attack generator and evaluator across 5 threat classes.
+- `src/kiberlabs_bench/guards.py`: Shared boundary guards (`validate_outbound_url`, `validate_safe_path`, `sanitize_fts5_query`, `ReplayGuard`, `validate_sku_payload`, `detect_prompt_injection`, `validate_mcp_tool_metadata`).
+- `src/kiberlabs_bench/security_redteam.py`: 155-payload adversarial attack generator and evaluator across 6 threat classes.
 - `src/kiberlabs_bench/runner.py`: High-resolution (`time.perf_counter_ns`) benchmark harness with exact percentile calculation, 50-thread SQLite WAL stress test, and JSON/Markdown report serialization.
 - `.github/workflows/ci.yml`: Automated CI running on every `push`, `pull_request`, and weekly Monday schedule (`0 6 * * 1`) across Python `3.11` and `3.12`.
 

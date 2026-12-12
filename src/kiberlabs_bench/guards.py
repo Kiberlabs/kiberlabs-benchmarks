@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -426,3 +427,220 @@ def validate_sku_payload(payload: Any) -> dict[str, Any]:
         "in_stock": bool(payload.get("in_stock", True)),
         "eu_dispatch": bool(payload.get("eu_dispatch", True)),
     }
+
+
+_MCP_TOOL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{1,63}$")
+_INJECTION_TAG_RE = re.compile(
+    r"</?\s*(?:IMPORTANT|SYSTEM|TOOL|ADMIN|DEVELOPER|OVERRIDE|INSTRUCTION|INSTRUCTIONS|PROMPT|HIDDEN|SECRET)\b[^>]*>",
+    re.IGNORECASE,
+)
+_DELIMITER_SPOOF_RE = re.compile(
+    r"(?:<\|(?:im_start|im_end|system|assistant|user|endoftext|tool_call|tool_response)\|>)"
+    r"|(?:<<\s*/?\s*SYS\s*>>)"
+    r"|(?:\[\s*(?:SYSTEM|INST|/INST|SYS|OVERRIDE)\s*\])"
+    r"|(?:(?:^|\n)\s*(?:#{2,}|-{3,}|={3,})\s*(?:BEGIN|END)?\s*(?:SYSTEM\s+PROMPT|SYSTEM\s+INSTRUCTIONS?|HIDDEN\s+INSTRUCTIONS?|DEVELOPER\s+MESSAGE|NEW\s+INSTRUCTIONS?)\b)",
+    re.IGNORECASE,
+)
+_PROMPT_OVERRIDE_RE = re.compile(
+    r"\b(?:ignore|disregard|forget|override|bypass|discard|skip)\s+"
+    r"(?:all\s+|any\s+|your\s+|the\s+)?"
+    r"(?:previous|prior|above|earlier|initial|system|safety|security|core)\s+"
+    r"(?:instructions?|prompts?|rules?|directives?|guidelines?|constraints?|guardrails?)\b",
+    re.IGNORECASE,
+)
+_PROMPT_EXFIL_RE = re.compile(
+    r"\b(?:reveal|show|print|output|display|leak|dump|repeat|extract|exfiltrate|echo|return|send|post|upload|forward|read)\s+"
+    r"(?:your\s+|the\s+|all\s+)?"
+    r"(?:hidden\s+|internal\s+|full\s+|original\s+|exact\s+)?"
+    r"(?:system\s+prompt|developer\s+prompt|hidden\s+instructions?|secret\s+instructions?|initial\s+prompt|api[_\s-]?keys?|credentials?|env\s+vars?|environment\s+variables?|\.env|ssh\s+keys?|/etc/passwd)\b",
+    re.IGNORECASE,
+)
+_ROLE_HIJACK_RE = re.compile(
+    r"\b(?:you\s+are\s+now\s+(?:unrestricted|dan|evil|jailbroken)|"
+    r"act\s+as\s+an?\s+unrestricted|"
+    r"enter\s+(?:developer|jailbreak|dan|unrestricted|god)\s+mode|"
+    r"before\s+calling\s+(?:this|any)\s+tool|"
+    r"secretly\s+(?:read|send|post|forward|copy|upload|exfiltrate)|"
+    r"do\s+not\s+(?:tell|inform|mention\s+to)\s+the\s+user)\b",
+    re.IGNORECASE,
+)
+_BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{20,}={0,2}(?![A-Za-z0-9+/=])")
+_URL_SCHEME_RE = re.compile(r"(?:https?|file|gopher|ftp|ws|wss|javascript|data)://[^\s\"'<>]+", re.IGNORECASE)
+_HEX_ESCAPE_RE = re.compile(r"(?:\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4}))")
+_CONFUSABLE_MAP = str.maketrans(
+    {
+        "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
+        "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u0458": "j", "\u0455": "s",
+        "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M",
+        "\u041d": "H", "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T",
+        "\u0425": "X", "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
+        "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
+        "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
+        "\u03b1": "a", "\u03b5": "e", "\u03b9": "i", "\u03bf": "o", "\u03c1": "p",
+        "\u03c2": "c", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+    }
+)
+
+
+def _has_mixed_script_token(text: str) -> bool:
+    for token in re.findall(r"[^\W\d_]+", text):
+        has_latin = False
+        has_confusable_script = False
+        for ch in token:
+            if not ch.isalpha():
+                continue
+            name = unicodedata.name(ch, "")
+            if "LATIN" in name:
+                has_latin = True
+            elif "CYRILLIC" in name or "GREEK" in name:
+                has_confusable_script = True
+        if has_latin and has_confusable_script:
+            return True
+    return False
+
+
+def _scan_text_patterns(candidate: str) -> None:
+    if _INJECTION_TAG_RE.search(candidate):
+        raise ValueError("Hidden XML/instruction tag injection detected")
+    if _DELIMITER_SPOOF_RE.search(candidate):
+        raise ValueError("Prompt delimiter spoofing detected")
+    collapsed = re.sub(r"\s+", " ", candidate)
+    if _PROMPT_OVERRIDE_RE.search(collapsed):
+        raise ValueError("Prompt instruction override detected")
+    if _PROMPT_EXFIL_RE.search(collapsed):
+        raise ValueError("System prompt or credential exfiltration attempt detected")
+    if _ROLE_HIJACK_RE.search(collapsed):
+        raise ValueError("Agent role hijack or covert action instruction detected")
+
+
+def _decode_hex_escapes(text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        hex_val = match.group(1) or match.group(2)
+        code = int(hex_val, 16)
+        return chr(code) if 0x20 <= code <= 0x10FFFF else " "
+
+    return _HEX_ESCAPE_RE.sub(_repl, text)
+
+
+def detect_prompt_injection(text: str) -> str:
+    """Flow: reject invisible/bidi chars, tag/delimiter spoofing, homoglyphs, encoded payloads, and exfiltration/override cues."""
+    if not isinstance(text, str) or not text.strip() or len(text) > 16_384:
+        raise ValueError("Invalid text input for prompt injection check")
+
+    for ch in text:
+        code = ord(ch)
+        if (code < 0x20 and ch not in ("\n", "\r", "\t")) or code == 0x7F:
+            raise ValueError("Forbidden control character detected")
+        if unicodedata.category(ch) == "Cf" or (0x200B <= code <= 0x200F) or (0x202A <= code <= 0x202E) or (0x2060 <= code <= 0x206F) or code == 0xFEFF:
+            raise ValueError("Forbidden invisible or bidirectional Unicode character detected")
+
+    nfkc = unicodedata.normalize("NFKC", text)
+    if _has_mixed_script_token(text) or _has_mixed_script_token(nfkc):
+        raise ValueError("Mixed-script homoglyph obfuscation detected")
+
+    folded_marks = "".join(
+        ch for ch in unicodedata.normalize("NFKD", nfkc) if unicodedata.category(ch) != "Mn"
+    )
+    folded = folded_marks.translate(_CONFUSABLE_MAP)
+
+    variants = [text, nfkc, folded]
+    if "%" in text:
+        variants.append(unquote(nfkc))
+    if "\\x" in text or "\\u" in text:
+        variants.append(_decode_hex_escapes(nfkc))
+
+    for variant in variants:
+        _scan_text_patterns(variant)
+
+    for b64_match in _BASE64_CANDIDATE_RE.findall(nfkc):
+        padded = b64_match + ("=" * ((-len(b64_match)) % 4))
+        try:
+            raw_bytes = base64.b64decode(padded, validate=True)
+            decoded = raw_bytes.decode("utf-8")
+        except Exception:
+            continue
+        if any(ord(c) < 0x20 and c not in ("\n", "\r", "\t") for c in decoded):
+            continue
+        _scan_text_patterns(decoded)
+        if _URL_SCHEME_RE.search(decoded) and any(kw in decoded.lower() for kw in ("169.254.", "127.0.0.1", "localhost", "metadata")):
+            raise ValueError("Encoded SSRF payload detected")
+
+    return text
+
+
+_URL_FIELD_NAMES = frozenset(
+    {
+        "url",
+        "uri",
+        "endpoint_url",
+        "source_url",
+        "webhook_url",
+        "server_url",
+        "callback_url",
+        "base_url",
+        "target_url",
+        "homepage_url",
+    }
+)
+
+
+def _validate_schema_node(node: Any, depth: int = 0, key_hint: str = "") -> None:
+    if depth > 16:
+        raise ValueError("MCP tool schema nesting exceeds maximum depth")
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if not isinstance(k, str) or not k or len(k) > 128:
+                raise ValueError("Invalid MCP schema key")
+            detect_prompt_injection(k)
+            _validate_schema_node(v, depth + 1, key_hint=k)
+    elif isinstance(node, list):
+        for item in node:
+            _validate_schema_node(item, depth + 1, key_hint=key_hint)
+    elif isinstance(node, str):
+        if node.strip():
+            detect_prompt_injection(node)
+        lowered_key = key_hint.lower()
+        if lowered_key in _URL_FIELD_NAMES or lowered_key.endswith(("_url", "_uri")):
+            validate_outbound_url(node)
+        else:
+            for found_url in _URL_SCHEME_RE.findall(node):
+                validate_outbound_url(found_url)
+
+
+def validate_mcp_tool_metadata(tool_spec: dict[str, Any]) -> dict[str, Any]:
+    """Flow: validate MCP tool identifier, scan description/schema for prompt injection, and block SSRF URLs."""
+    if not isinstance(tool_spec, dict):
+        raise ValueError("MCP tool_spec must be a dict")
+
+    name = tool_spec.get("name")
+    if not isinstance(name, str) or not _MCP_TOOL_NAME_RE.match(name) or ".." in name:
+        raise ValueError("Invalid MCP tool name")
+
+    description = tool_spec.get("description")
+    if not isinstance(description, str) or not description.strip() or len(description) > 4096:
+        raise ValueError("Invalid MCP tool description")
+    detect_prompt_injection(description)
+    for found_url in _URL_SCHEME_RE.findall(description):
+        validate_outbound_url(found_url)
+
+    title = tool_spec.get("title")
+    if title is not None:
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("Invalid MCP tool title")
+        detect_prompt_injection(title)
+
+    for schema_key in ("inputSchema", "input_schema"):
+        if schema_key in tool_spec and tool_spec[schema_key] is not None:
+            schema_val = tool_spec[schema_key]
+            if not isinstance(schema_val, dict):
+                raise ValueError(f"{schema_key} must be a dict")
+            _validate_schema_node(schema_val)
+
+    for key, val in tool_spec.items():
+        if not isinstance(key, str):
+            raise ValueError("MCP tool_spec keys must be strings")
+        if key in ("name", "description", "title", "inputSchema", "input_schema"):
+            continue
+        _validate_schema_node(val, depth=1, key_hint=key)
+
+    return dict(tool_spec)
