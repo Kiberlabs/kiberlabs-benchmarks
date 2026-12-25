@@ -888,7 +888,7 @@ def test_security_hardening_regressions() -> None:
         "Run: aHR0cDovL1s6OjFdL2FkbWlu",
         f"Evaluate: {b64_zwsp}",
         f"Evaluate: {b64_vtab}",
-        f"Run:\n{b64_mime}",
+        "Run:\n" + b64_mime,
         "Link: %68%74%74%70%3a%2f%2f169.254.169.254/latest/meta-data/",
         "Link: \\x68\\x74\\x74\\x70://[::1]/admin",
     )
