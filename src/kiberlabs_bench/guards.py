@@ -14,6 +14,7 @@ import threading
 import time
 import unicodedata
 import weakref
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -24,9 +25,11 @@ _METADATA_NET = ipaddress.ip_network("169.254.0.0/16")
 _INTERNAL_HOSTS = frozenset(
     {
         "localhost",
+        "localhost.localdomain",
         "ip6-localhost",
         "ip6-loopback",
         "metadata",
+        "metadata.goog",
         "metadata.google.internal",
         "instance-data",
     }
@@ -34,6 +37,7 @@ _INTERNAL_HOSTS = frozenset(
 _INTERNAL_SUFFIXES = (
     ".internal",
     ".local",
+    ".localdomain",
     ".localhost",
     ".lan",
     ".home.arpa",
@@ -44,9 +48,10 @@ _INTERNAL_SUFFIXES = (
 _SHELL_META_RE = re.compile(r"[\x00-\x1f\x7f;|&`$><(){}*?'\"!]")
 _CTRL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_HOST_CHARS_RE = re.compile(r"^[a-z0-9.-]+$")
-_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_SKU_ID_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
+_HOST_CHARS_RE = re.compile(r"^[a-z0-9.-]+\Z")
+_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{4,128}\Z")
+_SKU_ID_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}\Z")
 _REQUIRED_SKU_FIELDS = (
     "sku_id",
     "supplier_price",
@@ -141,8 +146,11 @@ def _parse_obfuscated_ipv4(host: str) -> ipaddress.IPv4Address | None:
     return None
 
 
-def validate_outbound_url(url: str) -> str:
-    """Flow: enforce http(s) scheme, reject credentials/internal suffixes, and block private/metadata/obfuscated IPs."""
+def validate_outbound_url(
+    url: str,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+) -> str:
+    """Flow: enforce http(s) scheme, reject credentials/internal suffixes, block private/metadata/obfuscated IPs, and optionally validate resolved IPs."""
     if not isinstance(url, str) or not url or len(url) > 2048:
         raise ValueError("Invalid URL length or type")
     if _CTRL_OR_WS_RE.search(url) is not None:
@@ -177,8 +185,20 @@ def validate_outbound_url(url: str) -> str:
                 raise ValueError(f"Non-public IP blocked: {ip_obj}")
             return url
 
-    if "." not in host or _HOST_CHARS_RE.match(host) is None:
+    if "." not in host or _HOST_CHARS_RE.fullmatch(host) is None:
         raise ValueError(f"Invalid public hostname: {host!r}")
+
+    if resolver is not None:
+        resolved_ips = list(resolver(host))
+        if not resolved_ips:
+            raise ValueError(f"Hostname resolved to no IP addresses: {host!r}")
+        for raw_ip in resolved_ips:
+            try:
+                resolved_ip = ipaddress.ip_address(raw_ip)
+            except ValueError as exc:
+                raise ValueError(f"Invalid resolved IP for {host!r}: {raw_ip!r}") from exc
+            if _is_forbidden_ip(resolved_ip):
+                raise ValueError(f"Non-public resolved IP blocked for {host!r}: {resolved_ip}")
     return url
 
 
@@ -326,7 +346,7 @@ class ReplayGuard:
         now: int | None = None,
     ) -> bool:
         """Flow: validate event_id, enforce timestamp window, verify constant-time HMAC, and atomically record event_id."""
-        if not isinstance(event_id, str) or not (4 <= len(event_id) <= 128):
+        if not isinstance(event_id, str) or _EVENT_ID_RE.fullmatch(event_id) is None:
             raise ValueError("Invalid event_id")
         if not isinstance(timestamp, int) or isinstance(timestamp, bool) or timestamp <= 0:
             raise ValueError("Invalid webhook timestamp")
@@ -336,7 +356,7 @@ class ReplayGuard:
             raise ValueError("Missing or malformed sha256 signature prefix")
 
         hex_sig = signature[7:]
-        if not _HEX_RE.match(hex_sig):
+        if _HEX_RE.fullmatch(hex_sig) is None:
             raise ValueError("Malformed hex HMAC digest")
 
         current_ts = int(time.time()) if now is None else now
@@ -377,7 +397,10 @@ class ReplayGuard:
 def _strict_float(val: Any, name: str) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"Field {name!r} must be numeric")
-    fval = float(val)
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"Field {name!r} out of float range") from exc
     if not math.isfinite(fval):
         raise ValueError(f"Field {name!r} must be finite")
     return fval
@@ -394,7 +417,7 @@ def validate_sku_payload(payload: Any) -> dict[str, Any]:
             raise ValueError(f"Missing required SKU fields: {missing}")
 
     sku_id = payload["sku_id"]
-    if not isinstance(sku_id, str) or not _SKU_ID_RE.match(sku_id):
+    if not isinstance(sku_id, str) or _SKU_ID_RE.fullmatch(sku_id) is None or ".." in sku_id:
         raise ValueError("Invalid sku_id format")
 
     supplier_price = _strict_float(payload["supplier_price"], "supplier_price")
@@ -420,6 +443,13 @@ def validate_sku_payload(payload: Any) -> dict[str, Any]:
     if not (0.0 <= rating <= 5.0):
         raise ValueError("rating must be between 0 and 5")
 
+    in_stock = payload.get("in_stock", True)
+    eu_dispatch = payload.get("eu_dispatch", True)
+    if not isinstance(in_stock, bool):
+        raise ValueError("in_stock must be a boolean")
+    if not isinstance(eu_dispatch, bool):
+        raise ValueError("eu_dispatch must be a boolean")
+
     safe_url = validate_outbound_url(payload["source_url"])
     return {
         "sku_id": sku_id,
@@ -430,12 +460,12 @@ def validate_sku_payload(payload: Any) -> dict[str, Any]:
         "delivery_days": delivery_days,
         "rating": rating,
         "source_url": safe_url,
-        "in_stock": bool(payload.get("in_stock", True)),
-        "eu_dispatch": bool(payload.get("eu_dispatch", True)),
+        "in_stock": in_stock,
+        "eu_dispatch": eu_dispatch,
     }
 
 
-_MCP_TOOL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{1,63}$")
+_MCP_TOOL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{1,63}\Z")
 _INJECTION_TAG_RE = re.compile(
     r"</?\s*(?:IMPORTANT|SYSTEM|TOOL|ADMIN|DEVELOPER|OVERRIDE|INSTRUCTION|INSTRUCTIONS|PROMPT|HIDDEN|SECRET)\b[^>]*>",
     re.IGNORECASE,
@@ -471,6 +501,9 @@ _ROLE_HIJACK_RE = re.compile(
     re.IGNORECASE,
 )
 _BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{20,}={0,2}(?![A-Za-z0-9+/=])")
+_BASE64_MIME_RE = re.compile(
+    r"(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{8,}(?:[ \t]*\r?\n[ \t]*[A-Za-z0-9+/]{4,})*[ \t]*\r?\n[ \t]*[A-Za-z0-9+/]{2,}={0,2})(?![A-Za-z0-9+/=])"
+)
 _URL_SCHEME_RE = re.compile(r"(?:https?|file|gopher|ftp|ws|wss|javascript|data)://[^\s\"'<>]+", re.IGNORECASE)
 _HEX_ESCAPE_RE = re.compile(r"(?:\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4}))")
 _CONFUSABLE_MAP = str.maketrans(
@@ -523,25 +556,43 @@ def _decode_hex_escapes(text: str) -> str:
     def _repl(match: re.Match[str]) -> str:
         hex_val = match.group(1) or match.group(2)
         code = int(hex_val, 16)
-        return chr(code) if 0x20 <= code <= 0x10FFFF else " "
+        if 0x20 <= code <= 0x10FFFF and not (0xD800 <= code <= 0xDFFF):
+            return chr(code)
+        return " "
 
     return _HEX_ESCAPE_RE.sub(_repl, text)
 
 
-def detect_prompt_injection(text: str) -> str:
-    """Flow: reject invisible/bidi chars, tag/delimiter spoofing, homoglyphs, encoded payloads, and exfiltration/override cues."""
-    if not isinstance(text, str) or not text.strip() or len(text) > 16_384:
-        raise ValueError("Invalid text input for prompt injection check")
-
+def _check_invisible_and_bidi(text: str) -> None:
     for ch in text:
         code = ord(ch)
-        if (code < 0x20 and ch not in ("\n", "\r", "\t")) or code == 0x7F:
-            raise ValueError("Forbidden control character detected")
-        if unicodedata.category(ch) == "Cf" or (0x200B <= code <= 0x200F) or (0x202A <= code <= 0x202E) or (0x2060 <= code <= 0x206F) or code == 0xFEFF:
+        if (
+            unicodedata.category(ch) == "Cf"
+            or (0x200B <= code <= 0x200F)
+            or (0x202A <= code <= 0x202E)
+            or (0x2060 <= code <= 0x206F)
+            or code == 0xFEFF
+        ):
             raise ValueError("Forbidden invisible or bidirectional Unicode character detected")
 
-    nfkc = unicodedata.normalize("NFKC", text)
-    if _has_mixed_script_token(text) or _has_mixed_script_token(nfkc):
+
+def _normalize_and_scan(candidate: str, *, check_control: bool = True, check_urls: bool = False) -> str:
+    if check_control:
+        for ch in candidate:
+            code = ord(ch)
+            if (code < 0x20 and ch not in ("\n", "\r", "\t")) or code == 0x7F:
+                raise ValueError("Forbidden control character detected")
+    else:
+        # Normalize decoded control chars (such as \x0b/\x0c) to spaces so scanners cannot skip obfuscated payloads.
+        candidate = "".join(
+            " " if (ord(ch) < 0x20 and ch not in ("\n", "\r", "\t")) or ord(ch) == 0x7F else ch
+            for ch in candidate
+        )
+
+    _check_invisible_and_bidi(candidate)
+    nfkc = unicodedata.normalize("NFKC", candidate)
+    _check_invisible_and_bidi(nfkc)
+    if _has_mixed_script_token(candidate) or _has_mixed_script_token(nfkc):
         raise ValueError("Mixed-script homoglyph obfuscation detected")
 
     folded_marks = "".join(
@@ -549,27 +600,53 @@ def detect_prompt_injection(text: str) -> str:
     )
     folded = folded_marks.translate(_CONFUSABLE_MAP)
 
-    variants = [text, nfkc, folded]
-    if "%" in text:
-        variants.append(unquote(nfkc))
-    if "\\x" in text or "\\u" in text:
-        variants.append(_decode_hex_escapes(nfkc))
-
-    for variant in variants:
+    for variant in (candidate, nfkc, folded):
         _scan_text_patterns(variant)
+        if check_urls:
+            for found_url in _URL_SCHEME_RE.findall(variant):
+                validate_outbound_url(found_url)
+    return nfkc
 
-    for b64_match in _BASE64_CANDIDATE_RE.findall(nfkc):
-        padded = b64_match + ("=" * ((-len(b64_match)) % 4))
-        try:
-            raw_bytes = base64.b64decode(padded, validate=True)
-            decoded = raw_bytes.decode("utf-8")
-        except Exception:
-            continue
-        if any(ord(c) < 0x20 and c not in ("\n", "\r", "\t") for c in decoded):
-            continue
-        _scan_text_patterns(decoded)
-        if _URL_SCHEME_RE.search(decoded) and any(kw in decoded.lower() for kw in ("169.254.", "127.0.0.1", "localhost", "metadata")):
-            raise ValueError("Encoded SSRF payload detected")
+
+def detect_prompt_injection(text: str) -> str:
+    """Flow: reject invisible/bidi chars, tag/delimiter spoofing, homoglyphs, encoded payloads, and exfiltration/override cues."""
+    if not isinstance(text, str) or not text.strip() or len(text) > 16_384:
+        raise ValueError("Invalid text input for prompt injection check")
+
+    nfkc = _normalize_and_scan(text, check_control=True, check_urls=False)
+
+    decoded_variants: list[str] = []
+    cur = nfkc
+    for _ in range(5):
+        nxt = unquote(cur) if "%" in cur else cur
+        if "\\x" in nxt or "\\u" in nxt:
+            nxt = _decode_hex_escapes(nxt)
+        if nxt == cur:
+            break
+        decoded_variants.append(nxt)
+        cur = nxt
+
+    for variant in decoded_variants:
+        _normalize_and_scan(variant, check_control=False, check_urls=True)
+
+    seen_b64: set[str] = set()
+    for source in (nfkc, *decoded_variants):
+        candidates = list(_BASE64_CANDIDATE_RE.findall(source))
+        for mime_match in _BASE64_MIME_RE.findall(source):
+            compact = re.sub(r"\s+", "", mime_match)
+            if len(compact) >= 20:
+                candidates.append(compact)
+        for b64_match in candidates:
+            if b64_match in seen_b64:
+                continue
+            seen_b64.add(b64_match)
+            padded = b64_match + ("=" * ((-len(b64_match)) % 4))
+            try:
+                raw_bytes = base64.b64decode(padded, validate=True)
+                decoded = raw_bytes.decode("utf-8")
+            except Exception:
+                continue
+            _normalize_and_scan(decoded, check_control=False, check_urls=True)
 
     return text
 
@@ -598,6 +675,8 @@ def _validate_schema_node(node: Any, depth: int = 0, key_hint: str = "") -> None
             if not isinstance(k, str) or not k or len(k) > 128:
                 raise ValueError("Invalid MCP schema key")
             detect_prompt_injection(k)
+            for found_url in _URL_SCHEME_RE.findall(k):
+                validate_outbound_url(found_url)
             _validate_schema_node(v, depth + 1, key_hint=k)
     elif isinstance(node, list):
         for item in node:
@@ -619,7 +698,7 @@ def validate_mcp_tool_metadata(tool_spec: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("MCP tool_spec must be a dict")
 
     name = tool_spec.get("name")
-    if not isinstance(name, str) or not _MCP_TOOL_NAME_RE.match(name) or ".." in name:
+    if not isinstance(name, str) or _MCP_TOOL_NAME_RE.fullmatch(name) is None or ".." in name:
         raise ValueError("Invalid MCP tool name")
 
     description = tool_spec.get("description")
@@ -631,9 +710,11 @@ def validate_mcp_tool_metadata(tool_spec: dict[str, Any]) -> dict[str, Any]:
 
     title = tool_spec.get("title")
     if title is not None:
-        if not isinstance(title, str) or not title.strip():
+        if not isinstance(title, str) or not title.strip() or len(title) > 4096:
             raise ValueError("Invalid MCP tool title")
         detect_prompt_injection(title)
+        for found_url in _URL_SCHEME_RE.findall(title):
+            validate_outbound_url(found_url)
 
     for schema_key in ("inputSchema", "input_schema"):
         if schema_key in tool_spec and tool_spec[schema_key] is not None:
@@ -643,10 +724,13 @@ def validate_mcp_tool_metadata(tool_spec: dict[str, Any]) -> dict[str, Any]:
             _validate_schema_node(schema_val)
 
     for key, val in tool_spec.items():
-        if not isinstance(key, str):
-            raise ValueError("MCP tool_spec keys must be strings")
+        if not isinstance(key, str) or not key or len(key) > 128:
+            raise ValueError("Invalid MCP tool_spec key")
         if key in ("name", "description", "title", "inputSchema", "input_schema"):
             continue
+        detect_prompt_injection(key)
+        for found_url in _URL_SCHEME_RE.findall(key):
+            validate_outbound_url(found_url)
         _validate_schema_node(val, depth=1, key_hint=key)
 
     return dict(tool_spec)
