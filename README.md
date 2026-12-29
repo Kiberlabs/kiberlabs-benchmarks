@@ -11,7 +11,7 @@ Reproducible performance, **50-thread & 16-thread SQLite WAL multi-thread conten
 - **Interactive Fixed-Price SOW PDF Generator:** [kiberlabs.github.io/sow.html](https://kiberlabs.github.io/sow.html)
 
 
-> **Public Evaluation Sandbox & Scope Note:** This repository contains the open reference core and deterministic `pytest` harness operating on synthetic fixtures (`data/sample_*`) under the [MIT License](LICENSE). Production connectors (live anti-bot scrapers, WhatsApp/Telegram cloud webhooks, ERP/SAP & VIES adapters, and multi-tenant deployment manifests) are maintained in **KiberLabs Private Enterprise Repositories** and delivered under client SOW.
+> **Public Evaluation Sandbox & Scope Note:** This repository contains the open reference core and deterministic `pytest` harness operating on in-memory synthetic workloads and adversarial payloads under the [MIT License](LICENSE). Production connectors (live anti-bot scrapers, WhatsApp/Telegram cloud webhooks, ERP/SAP & VIES adapters, and multi-tenant deployment manifests) are maintained in **KiberLabs Private Enterprise Repositories** and delivered under client SOW.
 ---
 
 ## Measured Reference Results (`v0.1.0`)

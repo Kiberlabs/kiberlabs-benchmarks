@@ -393,7 +393,11 @@ def bench_sqlite_wal_concurrency(workers: int = 50, ops_per_worker: int = 40) ->
                             ).fetchone()
                             local_reads += 1
                     except sqlite3.OperationalError as exc:
-                        if "locked" in str(exc).lower():
+                        try:
+                            conn.rollback()
+                        except sqlite3.Error:
+                            pass
+                        if "locked" in str(exc).lower() or "busy" in str(exc).lower():
                             local_locks += 1
                         else:
                             raise

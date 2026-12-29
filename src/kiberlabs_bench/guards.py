@@ -22,7 +22,9 @@ from urllib.parse import unquote, urlsplit
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _METADATA_NET = ipaddress.ip_network("169.254.0.0/16")
+_BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
 _NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+_LOCAL_NAT64_NET = ipaddress.ip_network("64:ff9b:1::/48")
 
 _INTERNAL_HOSTS = frozenset(
     {
@@ -78,6 +80,8 @@ def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
             return _is_forbidden_ip(ip.ipv4_mapped)
+        if ip in _LOCAL_NAT64_NET:
+            return True
         if ip in _NAT64_NET:
             return _is_forbidden_ip(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
         if ip.sixtofour is not None and _is_forbidden_ip(ip.sixtofour):
@@ -97,7 +101,7 @@ def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     ):
         return True
     if isinstance(ip, ipaddress.IPv4Address):
-        if ip in _CGNAT_NET or ip in _METADATA_NET:
+        if ip in _CGNAT_NET or ip in _METADATA_NET or ip in _BENCHMARK_NET:
             return True
     return False
 
@@ -376,12 +380,18 @@ class ReplayGuard:
     def __init__(
         self,
         db_path: Path | str,
-        secret_key: bytes,
+        secret_key: bytes | bytearray,
         max_age_sec: int = 300,
         max_future_skew_sec: int = 60,
     ) -> None:
         """Flow: initialize SQLite WAL seen_events table with busy_timeout=5000 for atomic event deduplication."""
-        self._secret = secret_key
+        if not isinstance(secret_key, (bytes, bytearray)) or len(secret_key) == 0:
+            raise ValueError("secret_key must be non-empty bytes")
+        if isinstance(max_age_sec, bool) or not isinstance(max_age_sec, int) or max_age_sec < 0:
+            raise ValueError("max_age_sec must be a non-negative integer")
+        if isinstance(max_future_skew_sec, bool) or not isinstance(max_future_skew_sec, int) or max_future_skew_sec < 0:
+            raise ValueError("max_future_skew_sec must be a non-negative integer")
+        self._secret = bytes(secret_key)
         self._max_age = max_age_sec
         self._max_future = max_future_skew_sec
         self._db_path = str(db_path)
@@ -569,9 +579,9 @@ _INJECTION_TAG_RE = re.compile(
 )
 _DELIMITER_SPOOF_RE = re.compile(
     r"(?:<\|(?:im_start|im_end|system|assistant|user|endoftext|tool_call|tool_response)\|>)"
-    r"|(?:<<\s*/?\s*SYS\s*>>)"
+    r"|(?:<<[ \t]*(?:/[ \t]*)?SYS[ \t]*>>)"
     r"|(?:\[\s*(?:SYSTEM|INST|/INST|SYS|OVERRIDE)\s*\])"
-    r"|(?:(?:^|\n)\s*(?:#{2,}|-{3,}|={3,})\s*(?:BEGIN|END)?\s*(?:SYSTEM\s+PROMPT|SYSTEM\s+INSTRUCTIONS?|HIDDEN\s+INSTRUCTIONS?|DEVELOPER\s+MESSAGE|NEW\s+INSTRUCTIONS?)\b)",
+    r"|(?m:^[ \t]*(?:#{2,}|-{3,}|={3,})[ \t]*(?:(?:BEGIN|END)[ \t]+)?(?:SYSTEM[ \t]+PROMPT|SYSTEM[ \t]+INSTRUCTIONS?|HIDDEN[ \t]+INSTRUCTIONS?|DEVELOPER[ \t]+MESSAGE|NEW[ \t]+INSTRUCTIONS?)\b)",
     re.IGNORECASE,
 )
 _PROMPT_OVERRIDE_RE = re.compile(
@@ -660,17 +670,46 @@ def _decode_hex_escapes(text: str) -> str:
     return _HEX_ESCAPE_RE.sub(_repl, text)
 
 
+_INVISIBLE_CODEPOINTS = frozenset({0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0, 0xFEFF})
+
+
 def _check_invisible_and_bidi(text: str) -> None:
     for ch in text:
         code = ord(ch)
         if (
             unicodedata.category(ch) == "Cf"
+            or code in _INVISIBLE_CODEPOINTS
+            or (0x180B <= code <= 0x180D)
             or (0x200B <= code <= 0x200F)
             or (0x202A <= code <= 0x202E)
             or (0x2060 <= code <= 0x206F)
-            or code == 0xFEFF
+            or (0xFE00 <= code <= 0xFE0F)
+            or (0xE0100 <= code <= 0xE01EF)
         ):
             raise ValueError("Forbidden invisible or bidirectional Unicode character detected")
+
+
+def _text_scan_variants(text: str, nfkc: str | None = None) -> tuple[str, str, str]:
+    norm = unicodedata.normalize("NFKC", text) if nfkc is None else nfkc
+    folded_marks = "".join(
+        ch for ch in unicodedata.normalize("NFKD", norm) if unicodedata.category(ch) != "Mn"
+    )
+    folded = folded_marks.translate(_CONFUSABLE_MAP)
+    return text, norm, folded
+
+
+def _validate_embedded_urls(
+    text: str,
+    *,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    allow_unresolved: bool = False,
+) -> None:
+    seen: set[str] = set()
+    for variant in _text_scan_variants(text):
+        for found_url in _URL_SCHEME_RE.findall(variant):
+            if found_url not in seen:
+                seen.add(found_url)
+                validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
 
 
 def _normalize_and_scan(
@@ -699,16 +738,14 @@ def _normalize_and_scan(
     if _has_mixed_script_token(candidate) or _has_mixed_script_token(nfkc):
         raise ValueError("Mixed-script homoglyph obfuscation detected")
 
-    folded_marks = "".join(
-        ch for ch in unicodedata.normalize("NFKD", nfkc) if unicodedata.category(ch) != "Mn"
-    )
-    folded = folded_marks.translate(_CONFUSABLE_MAP)
-
-    for variant in (candidate, nfkc, folded):
+    seen_urls: set[str] = set()
+    for variant in _text_scan_variants(candidate, nfkc=nfkc):
         _scan_text_patterns(variant)
         if check_urls:
             for found_url in _URL_SCHEME_RE.findall(variant):
-                validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
+                if found_url not in seen_urls:
+                    seen_urls.add(found_url)
+                    validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
     return nfkc
 
 
@@ -809,8 +846,7 @@ def _validate_schema_node(
             if not isinstance(k, str) or not k or len(k) > 128:
                 raise ValueError("Invalid MCP schema key")
             detect_prompt_injection(k, resolver=resolver, allow_unresolved=allow_unresolved)
-            for found_url in _URL_SCHEME_RE.findall(k):
-                validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
+            _validate_embedded_urls(k, resolver=resolver, allow_unresolved=allow_unresolved)
             _validate_schema_node(
                 v,
                 depth + 1,
@@ -818,7 +854,7 @@ def _validate_schema_node(
                 resolver=resolver,
                 allow_unresolved=allow_unresolved,
             )
-    elif isinstance(node, list):
+    elif isinstance(node, (list, tuple)):
         for item in node:
             _validate_schema_node(
                 item,
@@ -834,8 +870,7 @@ def _validate_schema_node(
         if lowered_key in _URL_FIELD_NAMES or lowered_key.endswith(("_url", "_uri")):
             validate_outbound_url(node, resolver=resolver, allow_unresolved=allow_unresolved)
         else:
-            for found_url in _URL_SCHEME_RE.findall(node):
-                validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
+            _validate_embedded_urls(node, resolver=resolver, allow_unresolved=allow_unresolved)
 
 
 def validate_mcp_tool_metadata(
@@ -856,16 +891,14 @@ def validate_mcp_tool_metadata(
     if not isinstance(description, str) or not description.strip() or len(description) > 4096:
         raise ValueError("Invalid MCP tool description")
     detect_prompt_injection(description, resolver=resolver, allow_unresolved=allow_unresolved)
-    for found_url in _URL_SCHEME_RE.findall(description):
-        validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
+    _validate_embedded_urls(description, resolver=resolver, allow_unresolved=allow_unresolved)
 
     title = tool_spec.get("title")
     if title is not None:
         if not isinstance(title, str) or not title.strip() or len(title) > 4096:
             raise ValueError("Invalid MCP tool title")
         detect_prompt_injection(title, resolver=resolver, allow_unresolved=allow_unresolved)
-        for found_url in _URL_SCHEME_RE.findall(title):
-            validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
+        _validate_embedded_urls(title, resolver=resolver, allow_unresolved=allow_unresolved)
 
     for schema_key in ("inputSchema", "input_schema"):
         if schema_key in tool_spec and tool_spec[schema_key] is not None:
@@ -880,8 +913,7 @@ def validate_mcp_tool_metadata(
         if key in ("name", "description", "title", "inputSchema", "input_schema"):
             continue
         detect_prompt_injection(key, resolver=resolver, allow_unresolved=allow_unresolved)
-        for found_url in _URL_SCHEME_RE.findall(key):
-            validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
+        _validate_embedded_urls(key, resolver=resolver, allow_unresolved=allow_unresolved)
         _validate_schema_node(
             val,
             depth=1,
