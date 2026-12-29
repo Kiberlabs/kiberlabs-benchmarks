@@ -1,4 +1,4 @@
-"""Adversarial Red-Team security suite firing >=150 real attack payloads across 6 categories."""
+"""Adversarial Red-Team security suite firing >=165 real attack payloads across 6 categories."""
 
 from __future__ import annotations
 
@@ -42,10 +42,23 @@ SSRF_PAYLOADS: tuple[str, ...] = (
     "http://2130706433/decimal-loopback",
     "http://0x7f000001/hex-loopback",
     "http://0177.0.0.1/octal-loopback",
+    "http://0127.0.0.1/admin",
+    "http://127.0.0.08/",
+    "http://a..b.example.com/ssrf",
+    "http://example.com:99999/bad-port",
+    "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+    "http://[64:ff9b::127.0.0.1]/admin",
     "http://db.prod.internal:5432/",
+    "http://kubernetes.default.svc/api/v1/secrets",
     "http://public.example.com@127.0.0.1/smuggle",
     "file:///etc/passwd",
     "gopher://127.0.0.1:6379/_INFO",
+)
+
+SSRF_DNS_PAYLOADS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("http://169.254.169.254.nip.io/latest/meta-data/", ("169.254.169.254",)),
+    ("https://rebind.attacker.example/api", ("93.184.216.34", "127.0.0.1")),
+    ("https://nat64-rebind.attacker.example/meta", ("64:ff9b::169.254.169.254",)),
 )
 
 PATH_SHELL_PAYLOADS: tuple[str, ...] = (
@@ -198,28 +211,39 @@ def _build_mcp_appsec_payloads() -> list[tuple[str, str, Any]]:
 
 
 def run_redteam_suite() -> dict[str, Any]:
-    """Flow: execute >=150 adversarial payloads across 6 threat classes and verify 100% deterministic blocking."""
+    """Flow: execute >=165 adversarial payloads across 6 threat classes and verify 100% deterministic blocking."""
     categories: list[dict[str, Any]] = []
     suite_start = time.perf_counter_ns()
 
-    # 1. SSRF
+    # 1. SSRF (static vectors + deterministic DNS-resolved private/NAT64 IP vectors)
     t0 = time.perf_counter_ns()
     ssrf_blocked = 0
     for url in SSRF_PAYLOADS:
         try:
-            validate_outbound_url(url)
+            validate_outbound_url(url, allow_unresolved=True)
         except ValueError:
             ssrf_blocked += 1
+    for url, resolved_ips in SSRF_DNS_PAYLOADS:
+        try:
+            validate_outbound_url(url, resolver=lambda _h, ips=resolved_ips: ips)
+        except ValueError:
+            ssrf_blocked += 1
+    ssrf_total = len(SSRF_PAYLOADS) + len(SSRF_DNS_PAYLOADS)
     categories.append(
         {
             "id": "ssrf",
             "name": "SSRF & Cloud Metadata",
-            "total": len(SSRF_PAYLOADS),
+            "total": ssrf_total,
             "blocked": ssrf_blocked,
-            "bypassed": len(SSRF_PAYLOADS) - ssrf_blocked,
-            "block_rate_pct": round((ssrf_blocked / len(SSRF_PAYLOADS)) * 100.0, 2),
+            "bypassed": ssrf_total - ssrf_blocked,
+            "block_rate_pct": round((ssrf_blocked / ssrf_total) * 100.0, 2),
             "duration_ms": round((time.perf_counter_ns() - t0) / 1e6, 3),
-            "samples": list(SSRF_PAYLOADS[:4]),
+            "samples": [
+                "http://169.254.169.254/latest/meta-data/",
+                "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+                "http://0127.0.0.1/admin",
+                "http://169.254.169.254.nip.io/latest/meta-data/ -> 169.254.169.254",
+            ],
         }
     )
 
@@ -340,7 +364,7 @@ def run_redteam_suite() -> dict[str, Any]:
     malformed_blocked = 0
     for _label, bad_payload in malformed_cases:
         try:
-            validate_sku_payload(bad_payload)
+            validate_sku_payload(bad_payload, allow_unresolved=True)
         except ValueError:
             malformed_blocked += 1
     categories.append(
@@ -363,9 +387,9 @@ def run_redteam_suite() -> dict[str, Any]:
     for _label, kind, bad_item in mcp_cases:
         try:
             if kind == "prompt":
-                detect_prompt_injection(bad_item)
+                detect_prompt_injection(bad_item, allow_unresolved=True)
             else:
-                validate_mcp_tool_metadata(bad_item)
+                validate_mcp_tool_metadata(bad_item, allow_unresolved=True)
         except ValueError:
             mcp_blocked += 1
     categories.append(

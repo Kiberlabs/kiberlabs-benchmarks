@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 import platform
 import re
@@ -13,9 +14,12 @@ import sqlite3
 import tempfile
 import threading
 import time
+import unicodedata
 from collections import deque
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -24,20 +28,56 @@ from kiberlabs_bench.guards import sanitize_fts5_query, validate_sku_payload
 from kiberlabs_bench.security_redteam import run_redteam_suite
 
 _SPAM_RE = re.compile(r"\b(crypto|airdrop|casino|betting|forex|viagra|free money)\b", re.IGNORECASE)
-_BUDGET_RE = re.compile(r"(?:€|\$|eur|usd)?\s*(\d{3,5})\s*(?:€|\$|eur|usd)?", re.IGNORECASE)
+_BUDGET_NUM = r"(?:\d{1,3}(?:[.,]\d{3}){1,3}|\d{3,7})"
+_BUDGET_RE = re.compile(
+    rf"(?:(?:€|\$|£|\b(?:eur|usd|gbp|budget|presupuesto)\b)[:\s]{{0,4}}(?P<pre>{_BUDGET_NUM})(?:[.,]\d{{1,2}})?(?!\d))"
+    rf"|(?:(?<!\d)(?P<post>{_BUDGET_NUM})(?:[.,]\d{{1,2}})?\s{{0,4}}(?:€|\$|£|(?:eur|usd|gbp)\b))",
+    re.IGNORECASE,
+)
 _EN_NEED_RE = re.compile(r"\b(scraper|bot|rag|api|invoice|automation|python)\b", re.IGNORECASE)
 _ES_NEED_RE = re.compile(r"\b(scraping|bot|facturas|automatizacion|precios|whatsapp|consulta)\b", re.IGNORECASE)
 
+_D_100 = Decimal("100")
+_D_RESERVE_RATE = Decimal("0.04")
+_D_MIN_MARGIN_PCT = Decimal("20")
+_D_MIN_PROFIT_EUR = Decimal("15")
+
+
+def _fold_accents(text: str) -> str:
+    """Flow: NFKD-decompose and strip combining marks so Spanish accents fold cleanly for NLU matching."""
+    return "".join(ch for ch in unicodedata.normalize("NFKD", text) if unicodedata.category(ch) != "Mn")
+
+
+def extract_budget_amount(msg: str) -> int:
+    """Flow: parse explicit currency/budget amounts in O(n) time without matching bare years or item counts."""
+    m = _BUDGET_RE.search(msg)
+    if m is None:
+        return 0
+    raw = m.group("pre") or m.group("post")
+    return int(raw.replace(",", "").replace(".", ""))
+
+
+def classify_lead_message(msg: str) -> str:
+    """Flow: classify bilingual EN/ES lead turn using accent-folded NLU and explicit budget thresholds."""
+    folded = _fold_accents(msg)
+    if _SPAM_RE.search(folded):
+        return "spam_blocked"
+    need = _EN_NEED_RE.search(folded) or _ES_NEED_RE.search(folded)
+    budget = extract_budget_amount(folded)
+    if need and budget >= 400:
+        return "handoff_ready"
+    return "qualifying"
+
 
 def compute_latency_stats(samples_ns: list[int], total_wall_ns: int) -> dict[str, float | int]:
-    """Flow: sort nanosecond latency samples and compute exact min/p50/p95/p99/max (ms) and ops/sec."""
+    """Flow: sort nanosecond latency samples and compute nearest-rank min/p50/p95/p99/max (ms) and ops/sec."""
     if not samples_ns:
         raise ValueError("Latency sample list cannot be empty")
     ordered = sorted(samples_ns)
     n = len(ordered)
 
     def pct(p: float) -> float:
-        idx = min(n - 1, max(0, int((p / 100.0) * (n - 1))))
+        idx = min(n - 1, max(0, math.ceil((p / 100.0) * n) - 1))
         return round(ordered[idx] / 1e6, 4)
 
     wall_sec = max(total_wall_ns / 1e9, 1e-9)
@@ -53,8 +93,34 @@ def compute_latency_stats(samples_ns: list[int], total_wall_ns: int) -> dict[str
     }
 
 
+def evaluate_margin_sieve_sku(
+    raw: dict[str, Any],
+    *,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    allow_unresolved: bool = False,
+) -> tuple[bool, Decimal, Decimal]:
+    """Flow: run 3-stage deterministic Margin Sieve (boundary/SSRF guard, operational gates, exact Decimal margin)."""
+    # Stage 1: boundary, numeric bounds, and SSRF URL validation
+    sku = validate_sku_payload(raw, resolver=resolver, allow_unresolved=allow_unresolved)
+    # Stage 2: hard operational gates
+    if not sku["in_stock"] or not sku["eu_dispatch"] or sku["delivery_days"] > 5 or sku["rating"] < 4.2:
+        return False, Decimal("0"), Decimal("0")
+    # Stage 3: exact Decimal net-margin calculation (zero IEEE-754 boundary drift)
+    resale = Decimal(str(sku["resale_price"]))
+    supplier = Decimal(str(sku["supplier_price"]))
+    shipping = Decimal(str(sku["shipping_cost"]))
+    fee_pct = Decimal(str(sku["fee_pct"]))
+
+    fee_eur = resale * fee_pct / _D_100
+    return_reserve = resale * _D_RESERVE_RATE
+    net_profit = resale - supplier - shipping - fee_eur - return_reserve
+    net_margin_pct = (net_profit / resale) * _D_100
+    approved = net_margin_pct >= _D_MIN_MARGIN_PCT and net_profit >= _D_MIN_PROFIT_EUR
+    return approved, net_profit, net_margin_pct
+
+
 def bench_margin_sieve(count: int = 10_000) -> dict[str, Any]:
-    """Flow: run deterministic 3-stage Margin Sieve + boundary/SSRF validation across `count` synthetic B2B SKUs."""
+    """Flow: run deterministic 3-stage Margin Sieve (offline synthetic URLs, exact Decimal math) across `count` B2B SKUs."""
     payloads = [
         {
             "sku_id": f"SKU-{i:05d}",
@@ -63,7 +129,7 @@ def bench_margin_sieve(count: int = 10_000) -> dict[str, Any]:
             "shipping_cost": 4.5 + (i % 5),
             "fee_pct": 12.0,
             "delivery_days": 1 + (i % 6),
-            "rating": 3.8 + ((i % 12) * 0.1),
+            "rating": round(3.8 + ((i % 12) * 0.1), 2),
             "source_url": f"https://catalog.supplier-eu.example/sku/{i}",
             "in_stock": (i % 10) != 0,
             "eu_dispatch": (i % 7) != 0,
@@ -77,20 +143,11 @@ def bench_margin_sieve(count: int = 10_000) -> dict[str, Any]:
     t_wall0 = time.perf_counter_ns()
     for raw in payloads:
         t0 = time.perf_counter_ns()
-        sku = validate_sku_payload(raw)
-        # Stage 1: hard operational gates
-        if not sku["in_stock"] or not sku["eu_dispatch"] or sku["delivery_days"] > 5 or sku["rating"] < 4.2:
-            rejected += 1
+        is_approved, _net_profit, _net_margin = evaluate_margin_sieve_sku(raw, allow_unresolved=True)
+        if is_approved:
+            approved += 1
         else:
-            # Stage 2: deterministic net-margin calculation
-            fee_eur = sku["resale_price"] * (sku["fee_pct"] / 100.0)
-            return_reserve = sku["resale_price"] * 0.04
-            net_profit = sku["resale_price"] - sku["supplier_price"] - sku["shipping_cost"] - fee_eur - return_reserve
-            net_margin_pct = (net_profit / sku["resale_price"]) * 100.0
-            if net_margin_pct >= 20.0 and net_profit >= 15.0:
-                approved += 1
-            else:
-                rejected += 1
+            rejected += 1
         samples_ns.append(time.perf_counter_ns() - t0)
     wall_ns = time.perf_counter_ns() - t_wall0
 
@@ -100,21 +157,28 @@ def bench_margin_sieve(count: int = 10_000) -> dict[str, Any]:
         "name": "Margin Sieve (3-Stage Deterministic Filter)",
         "unit": "SKUs/sec",
         **stats,
-        "details": {"approved": approved, "rejected": rejected, "llm_tokens_used": 0},
+        "details": {
+            "approved": approved,
+            "rejected": rejected,
+            "arithmetic": "decimal",
+            "dns_mode": "offline_synthetic_allow_unresolved",
+            "llm_tokens_used": 0,
+        },
     }
 
 
 def bench_lead_bot_nlu(count: int = 2_000) -> dict[str, Any]:
-    """Flow: execute bilingual EN/ES zero-token NLU + spam blocking + SQLite WAL webhook dedup across `count` turns."""
+    """Flow: execute bilingual EN/ES zero-token NLU + durable per-message WAL dedup with 25% duplicate replays."""
     messages = (
         "Hi we need a Python scraper with $900 budget asap",
-        "Hola buscamos automatizacion de facturas presupuesto 1200 EUR",
+        "Hola buscamos automatización de facturas presupuesto 1.200 EUR",
         "Free crypto airdrop bonus click now!",
-        "Need a FastAPI RAG bot for 1500 USD",
+        "Need a Python RAG bot for 1500 USD",
         "Necesitamos bot whatsapp para cualificar leads 800 eur",
     )
     qualified = 0
     spam_blocked = 0
+    duplicates_blocked = 0
     samples_ns: list[int] = []
 
     with tempfile.TemporaryDirectory(prefix="kl_bench_bot_") as tmp:
@@ -128,36 +192,42 @@ def bench_lead_bot_nlu(count: int = 2_000) -> dict[str, Any]:
             t_wall0 = time.perf_counter_ns()
             for i in range(count):
                 msg = messages[i % len(messages)]
-                msg_id = f"wh_{i:06d}"
+                # Inject realistic 25% duplicate webhook replays referencing the prior message ID
+                msg_id = f"wh_{i - 1:06d}" if (i > 0 and i % 4 == 3) else f"wh_{i:06d}"
                 t0 = time.perf_counter_ns()
-                if _SPAM_RE.search(msg):
-                    state = "spam_blocked"
+                state = classify_lead_message(msg)
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO webhook_dedup (msg_id, state) VALUES (?, ?)",
+                    (msg_id, state),
+                )
+                conn.commit()
+                if cur.rowcount == 0:
+                    duplicates_blocked += 1
+                elif state == "spam_blocked":
                     spam_blocked += 1
-                else:
-                    need = _EN_NEED_RE.search(msg) or _ES_NEED_RE.search(msg)
-                    budget_m = _BUDGET_RE.search(msg)
-                    budget = int(budget_m.group(1)) if budget_m else 0
-                    if need and budget >= 400:
-                        state = "handoff_ready"
-                        qualified += 1
-                    else:
-                        state = "qualifying"
-                conn.execute("INSERT INTO webhook_dedup (msg_id, state) VALUES (?, ?)", (msg_id, state))
-                if (i + 1) % 100 == 0:
-                    conn.commit()
+                elif state == "handoff_ready":
+                    qualified += 1
                 samples_ns.append(time.perf_counter_ns() - t0)
-            conn.commit()
             wall_ns = time.perf_counter_ns() - t_wall0
+            persisted_rows = int(conn.execute("SELECT COUNT(*) FROM webhook_dedup").fetchone()[0])
         finally:
             conn.close()
 
     stats = compute_latency_stats(samples_ns, wall_ns)
     return {
         "id": "lead_bot_nlu",
-        "name": "Lead Bot Bilingual NLU + WAL Dedup",
+        "name": "Lead Bot Bilingual NLU + Durable WAL Dedup (25% Replays)",
         "unit": "msgs/sec",
         **stats,
-        "details": {"qualified": qualified, "spam_blocked": spam_blocked, "llm_tokens_used": 0},
+        "details": {
+            "unique_processed": count - duplicates_blocked,
+            "duplicates_blocked": duplicates_blocked,
+            "persisted_rows": persisted_rows,
+            "commit_mode": "per_message_wal",
+            "qualified": qualified,
+            "spam_blocked": spam_blocked,
+            "llm_tokens_used": 0,
+        },
     }
 
 
@@ -186,7 +256,7 @@ def bench_rag_fts5_bm25(doc_count: int = 200, query_count: int = 1_000) -> dict[
                 ("REG-GDPR-ART33", "Article 33", "Personal data breach notification to supervisory authority within 72 hours."),
                 ("NORM-ES-FACTURA", "Articulo 29", "Conservacion obligatoria de facturas electronicas durante plazo legal de 6 años."),
                 ("ADR-001-WAL", "Section 1", "SQLite WAL journal mode with busy timeout 5000 eliminates concurrent read write lock contention."),
-                ("ADR-003-HMAC", "Section 3", "FastAPI gateway enforces HMAC API key constant time verification and rate limiting."),
+                ("ADR-003-HMAC", "Section 3", "API gateway enforces HMAC API key constant time verification and rate limiting."),
             )
             rows = []
             for idx in range(doc_count):
@@ -226,7 +296,7 @@ def bench_rag_fts5_bm25(doc_count: int = 200, query_count: int = 1_000) -> dict[
 
 
 def bench_gateway_auth_ratelimit(count: int = 2_000) -> dict[str, Any]:
-    """Flow: benchmark FastAPI Gateway HMAC X-API-Key constant-time auth + sliding-window rate limiter across `count` requests."""
+    """Flow: benchmark in-process constant-time token auth + sliding-window rate-limiter core (no HTTP/ASGI) across `count` requests."""
     secret = b"kiberlabs-gateway-master-key"
     expected_token = hmac.new(secret, b"tenant-alpha", hashlib.sha256).hexdigest()
     bad_token = hmac.new(secret, b"tenant-invalid", hashlib.sha256).hexdigest()
@@ -265,7 +335,7 @@ def bench_gateway_auth_ratelimit(count: int = 2_000) -> dict[str, Any]:
     stats = compute_latency_stats(samples_ns, wall_ns)
     return {
         "id": "gateway_auth_ratelimit",
-        "name": "FastAPI Gateway HMAC Auth + Rate Limit",
+        "name": "In-Process Auth + Rate-Limit Core (No HTTP/ASGI)",
         "unit": "reqs/sec",
         **stats,
         "details": {"allowed": allowed, "throttled": throttled, "unauthorized": unauthorized},
@@ -630,7 +700,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"- **Suite Version:** `v{report['benchmark_suite_version']}`",
         f"- **Runtime:** Python `{env['python_version']}` on `{env['platform']}` (`{env['cpu_count']}` CPUs)",
         "",
-        "## 1. Performance & Zero-Lock Concurrency Benchmarks",
+        "## 1. Performance & SQLite WAL Contention Benchmarks",
         "",
         "| Workload | Ops | Throughput | p50 (ms) | p95 (ms) | p99 (ms) | Wall (ms) |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -645,18 +715,25 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     wd = wal["details"]
     mwal = next(b for b in report["benchmarks"] if b["id"] == "maintenance_update_id_wal")
     mwd = mwal["details"]
+    lead = next(b for b in report["benchmarks"] if b["id"] == "lead_bot_nlu")
+    ld = lead["details"]
     lines.extend(
         [
             "",
-            f"**SQLite WAL Verification:** `{wd['concurrent_threads']}` concurrent threads, "
+            f"**SQLite WAL Multi-Thread Contention Test:** `{wd['concurrent_threads']}` concurrent threads, "
             f"`{wd['writes_committed']:,}` writes + `{wd['reads_completed']:,}` reads, "
             f"`{wd['persisted_rows']:,}` persisted rows, journal mode `{wd['journal_mode']}`, "
-            f"**`{wd['lock_errors']}` `database is locked` errors**.",
+            f"**`{wd['lock_errors']}` `database is locked` errors** "
+            f"(measures real writer-serialization tail latency; p99 `{wal['p99_ms']:.4f} ms`).",
             "",
-            f"**Maintenance 64-bit `update_id` WAL Verification:** `{mwd['concurrent_threads']}` concurrent threads, "
+            f"**Maintenance 64-bit `update_id` WAL Contention Test:** `{mwd['concurrent_threads']}` concurrent threads, "
             f"`{mwd['inserted_unique']:,}` unique inserts + `{mwd['duplicates_blocked']:,}` duplicate replays blocked, "
             f"`{mwd['persisted_rows']:,}` persisted rows, journal mode `{mwd['journal_mode']}`, "
-            f"**`{mwd['lock_errors']}` `database is locked` errors**.",
+            f"**`{mwd['lock_errors']}` `database is locked` errors** "
+            f"(p99 `{mwal['p99_ms']:.4f} ms`).",
+            "",
+            f"**Lead Bot Durable WAL Dedup:** `{ld['unique_processed']:,}` unique messages persisted + "
+            f"`{ld['duplicates_blocked']:,}` duplicate replays blocked (per-message WAL commits, `0` LLM tokens).",
             "",
             "## 2. Adversarial Red-Team Security Suite",
             "",

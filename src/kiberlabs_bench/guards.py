@@ -9,6 +9,7 @@ import ipaddress
 import math
 import random
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -21,6 +22,7 @@ from urllib.parse import unquote, urlsplit
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _METADATA_NET = ipaddress.ip_network("169.254.0.0/16")
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
 
 _INTERNAL_HOSTS = frozenset(
     {
@@ -43,12 +45,13 @@ _INTERNAL_SUFFIXES = (
     ".home.arpa",
     ".corp",
     ".intranet",
+    ".svc",
 )
 
 _SHELL_META_RE = re.compile(r"[\x00-\x1f\x7f;|&`$><(){}*?'\"!]")
 _CTRL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_HOST_CHARS_RE = re.compile(r"^[a-z0-9.-]+\Z")
+_RFC1123_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{4,128}\Z")
 _SKU_ID_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}\Z")
@@ -71,10 +74,12 @@ _FTS_TOKEN_RE = re.compile(r"[0-9A-Za-zÀ-ÿ_-]{2,40}")
 
 
 def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Flow: unwrap IPv4-mapped/6to4/teredo IPv6 addresses, then reject any non-public address range."""
+    """Flow: unwrap IPv4-mapped/NAT64/6to4/teredo IPv6 addresses, then reject any non-global/non-public address range."""
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
             return _is_forbidden_ip(ip.ipv4_mapped)
+        if ip in _NAT64_NET:
+            return _is_forbidden_ip(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
         if ip.sixtofour is not None and _is_forbidden_ip(ip.sixtofour):
             return True
         if ip.teredo is not None and any(_is_forbidden_ip(addr) for addr in ip.teredo):
@@ -82,7 +87,8 @@ def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         if ip.is_site_local:
             return True
     if (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -98,6 +104,8 @@ def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 
 def _parse_obfuscated_ipv4(host: str) -> ipaddress.IPv4Address | None:
     """Flow: detect single-integer, hex, octal, or shorthand dotted IPv4 hostnames."""
+    if not host.isascii():
+        return None
     try:
         # Single integer (decimal, 0x hex, or 0o/0 octal) e.g. 2130706433 or 0x7f000001
         if "." not in host:
@@ -146,11 +154,38 @@ def _parse_obfuscated_ipv4(host: str) -> ipaddress.IPv4Address | None:
     return None
 
 
-def validate_outbound_url(
+def _is_valid_public_hostname(host: str) -> bool:
+    """Flow: enforce RFC 1123 labels (1..63 chars, no empty labels/edge hyphens) and reject numeric/hex TLDs."""
+    if not host or len(host) > 253 or "." not in host:
+        return False
+    labels = host.split(".")
+    if any(_RFC1123_LABEL_RE.fullmatch(label) is None for label in labels):
+        return False
+    tld = labels[-1]
+    return (tld.isalpha() and len(tld) >= 2) or (tld.startswith("xn--") and len(tld) > 4)
+
+
+def _default_dns_resolver(host: str) -> list[str]:
+    """Flow: resolve A/AAAA records via socket.getaddrinfo and return deduplicated IP strings."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError as exc:
+        raise ValueError(f"DNS resolution failed for {host!r}: {exc}") from exc
+    seen: dict[str, None] = {}
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr:
+            seen[str(sockaddr[0])] = None
+    return list(seen)
+
+
+def resolve_outbound_url(
     url: str,
     resolver: Callable[[str], Iterable[str]] | None = None,
-) -> str:
-    """Flow: enforce http(s) scheme, reject credentials/internal suffixes, block private/metadata/obfuscated IPs, and optionally validate resolved IPs."""
+    *,
+    allow_unresolved: bool = False,
+) -> tuple[str, tuple[str, ...]]:
+    """Flow: enforce http(s), valid port, RFC 1123 host, reject obfuscated/non-public/NAT64 IPs, and return pinned IPs."""
     if not isinstance(url, str) or not url or len(url) > 2048:
         raise ValueError("Invalid URL length or type")
     if _CTRL_OR_WS_RE.search(url) is not None:
@@ -163,43 +198,96 @@ def validate_outbound_url(
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("Embedded credentials in URL are forbidden")
 
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid URL port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"URL port out of range: {port}")
+
     raw_host = parsed.hostname
     if not raw_host:
         raise ValueError("URL missing hostname")
-    host = raw_host.lower().rstrip(".")
+    host = raw_host.lower()
+    if host.endswith("."):
+        host = host[:-1]
     if not host:
         raise ValueError("URL missing hostname")
 
     if host in _INTERNAL_HOSTS or host.endswith(_INTERNAL_SUFFIXES):
         raise ValueError(f"Internal hostname blocked: {host!r}")
+    if "%" in host:
+        raise ValueError(f"Scoped IP literal blocked: {host!r}")
 
-    # Direct IPv4/IPv6 check (only when host can syntactically be an IP or obfuscated IP)
-    if ":" in host or "0" <= host[0] <= "9" or not host.isascii():
+    bracketed = "[" in parsed.netloc or "]" in parsed.netloc
+    # Direct IPv4/IPv6 or obfuscated IPv4 literal check
+    if bracketed or ":" in host or "0" <= host[0] <= "9" or not host.isascii():
+        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None
         try:
-            ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host)
+            ip_obj = ipaddress.ip_address(host)
         except ValueError:
-            ip_obj = _parse_obfuscated_ipv4(host)
+            ip_obj = None
 
         if ip_obj is not None:
+            if bracketed and not isinstance(ip_obj, ipaddress.IPv6Address):
+                raise ValueError(f"Bracketed non-IPv6 host blocked: {host!r}")
             if _is_forbidden_ip(ip_obj):
                 raise ValueError(f"Non-public IP blocked: {ip_obj}")
-            return url
+            return url, (str(ip_obj),)
 
-    if "." not in host or _HOST_CHARS_RE.fullmatch(host) is None:
+        # Reject ALL obfuscated IPv4 literals (public or private) to prevent CVE-2021-29921 parser differentials.
+        if _parse_obfuscated_ipv4(host) is not None:
+            raise ValueError(f"Obfuscated IPv4 literal blocked: {host!r}")
+        if bracketed:
+            raise ValueError(f"Invalid bracketed host: {host!r}")
+
+    if not _is_valid_public_hostname(host):
         raise ValueError(f"Invalid public hostname: {host!r}")
 
-    if resolver is not None:
-        resolved_ips = list(resolver(host))
-        if not resolved_ips:
-            raise ValueError(f"Hostname resolved to no IP addresses: {host!r}")
-        for raw_ip in resolved_ips:
-            try:
-                resolved_ip = ipaddress.ip_address(raw_ip)
-            except ValueError as exc:
-                raise ValueError(f"Invalid resolved IP for {host!r}: {raw_ip!r}") from exc
-            if _is_forbidden_ip(resolved_ip):
-                raise ValueError(f"Non-public resolved IP blocked for {host!r}: {resolved_ip}")
-    return url
+    if resolver is None:
+        if allow_unresolved:
+            return url, ()
+        active_resolver: Callable[[str], Iterable[str]] = _default_dns_resolver
+    else:
+        active_resolver = resolver
+
+    try:
+        resolved_ips = list(active_resolver(host))
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"DNS resolution failed for {host!r}: {exc}") from exc
+
+    if not resolved_ips:
+        raise ValueError(f"Hostname resolved to no IP addresses: {host!r}")
+
+    pinned_ips: list[str] = []
+    for raw_ip in resolved_ips:
+        if not isinstance(raw_ip, str):
+            raise ValueError(f"Invalid resolved IP for {host!r}: {raw_ip!r}")
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise ValueError(f"Invalid resolved IP for {host!r}: {raw_ip!r}") from exc
+        if _is_forbidden_ip(resolved_ip):
+            raise ValueError(f"Non-public resolved IP blocked for {host!r}: {resolved_ip}")
+        pinned_ips.append(str(resolved_ip))
+    return url, tuple(pinned_ips)
+
+
+def validate_outbound_url(
+    url: str,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    *,
+    allow_unresolved: bool = False,
+) -> str:
+    """Flow: fail-closed SSRF guard validating scheme/host/port/IPs and live DNS resolution by default."""
+    safe_url, _pinned_ips = resolve_outbound_url(
+        url,
+        resolver=resolver,
+        allow_unresolved=allow_unresolved,
+    )
+    return safe_url
 
 
 def validate_safe_path(base_dir: Path, untrusted_path: str) -> Path:
@@ -406,7 +494,12 @@ def _strict_float(val: Any, name: str) -> float:
     return fval
 
 
-def validate_sku_payload(payload: Any) -> dict[str, Any]:
+def validate_sku_payload(
+    payload: Any,
+    *,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    allow_unresolved: bool = False,
+) -> dict[str, Any]:
     """Flow: validate types, finite numeric bounds, SKU identifier pattern, and outbound SSRF safety."""
     if not isinstance(payload, dict):
         raise ValueError("SKU payload must be a dict")
@@ -450,7 +543,11 @@ def validate_sku_payload(payload: Any) -> dict[str, Any]:
     if not isinstance(eu_dispatch, bool):
         raise ValueError("eu_dispatch must be a boolean")
 
-    safe_url = validate_outbound_url(payload["source_url"])
+    safe_url = validate_outbound_url(
+        payload["source_url"],
+        resolver=resolver,
+        allow_unresolved=allow_unresolved,
+    )
     return {
         "sku_id": sku_id,
         "supplier_price": supplier_price,
@@ -576,7 +673,14 @@ def _check_invisible_and_bidi(text: str) -> None:
             raise ValueError("Forbidden invisible or bidirectional Unicode character detected")
 
 
-def _normalize_and_scan(candidate: str, *, check_control: bool = True, check_urls: bool = False) -> str:
+def _normalize_and_scan(
+    candidate: str,
+    *,
+    check_control: bool = True,
+    check_urls: bool = False,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    allow_unresolved: bool = False,
+) -> str:
     if check_control:
         for ch in candidate:
             code = ord(ch)
@@ -604,16 +708,27 @@ def _normalize_and_scan(candidate: str, *, check_control: bool = True, check_url
         _scan_text_patterns(variant)
         if check_urls:
             for found_url in _URL_SCHEME_RE.findall(variant):
-                validate_outbound_url(found_url)
+                validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
     return nfkc
 
 
-def detect_prompt_injection(text: str) -> str:
+def detect_prompt_injection(
+    text: str,
+    *,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    allow_unresolved: bool = False,
+) -> str:
     """Flow: reject invisible/bidi chars, tag/delimiter spoofing, homoglyphs, encoded payloads, and exfiltration/override cues."""
     if not isinstance(text, str) or not text.strip() or len(text) > 16_384:
         raise ValueError("Invalid text input for prompt injection check")
 
-    nfkc = _normalize_and_scan(text, check_control=True, check_urls=False)
+    nfkc = _normalize_and_scan(
+        text,
+        check_control=True,
+        check_urls=False,
+        resolver=resolver,
+        allow_unresolved=allow_unresolved,
+    )
 
     decoded_variants: list[str] = []
     cur = nfkc
@@ -627,7 +742,13 @@ def detect_prompt_injection(text: str) -> str:
         cur = nxt
 
     for variant in decoded_variants:
-        _normalize_and_scan(variant, check_control=False, check_urls=True)
+        _normalize_and_scan(
+            variant,
+            check_control=False,
+            check_urls=True,
+            resolver=resolver,
+            allow_unresolved=allow_unresolved,
+        )
 
     seen_b64: set[str] = set()
     for source in (nfkc, *decoded_variants):
@@ -646,7 +767,13 @@ def detect_prompt_injection(text: str) -> str:
                 decoded = raw_bytes.decode("utf-8")
             except Exception:
                 continue
-            _normalize_and_scan(decoded, check_control=False, check_urls=True)
+            _normalize_and_scan(
+                decoded,
+                check_control=False,
+                check_urls=True,
+                resolver=resolver,
+                allow_unresolved=allow_unresolved,
+            )
 
     return text
 
@@ -667,32 +794,56 @@ _URL_FIELD_NAMES = frozenset(
 )
 
 
-def _validate_schema_node(node: Any, depth: int = 0, key_hint: str = "") -> None:
+def _validate_schema_node(
+    node: Any,
+    depth: int = 0,
+    key_hint: str = "",
+    *,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    allow_unresolved: bool = False,
+) -> None:
     if depth > 16:
         raise ValueError("MCP tool schema nesting exceeds maximum depth")
     if isinstance(node, dict):
         for k, v in node.items():
             if not isinstance(k, str) or not k or len(k) > 128:
                 raise ValueError("Invalid MCP schema key")
-            detect_prompt_injection(k)
+            detect_prompt_injection(k, resolver=resolver, allow_unresolved=allow_unresolved)
             for found_url in _URL_SCHEME_RE.findall(k):
-                validate_outbound_url(found_url)
-            _validate_schema_node(v, depth + 1, key_hint=k)
+                validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
+            _validate_schema_node(
+                v,
+                depth + 1,
+                key_hint=k,
+                resolver=resolver,
+                allow_unresolved=allow_unresolved,
+            )
     elif isinstance(node, list):
         for item in node:
-            _validate_schema_node(item, depth + 1, key_hint=key_hint)
+            _validate_schema_node(
+                item,
+                depth + 1,
+                key_hint=key_hint,
+                resolver=resolver,
+                allow_unresolved=allow_unresolved,
+            )
     elif isinstance(node, str):
         if node.strip():
-            detect_prompt_injection(node)
+            detect_prompt_injection(node, resolver=resolver, allow_unresolved=allow_unresolved)
         lowered_key = key_hint.lower()
         if lowered_key in _URL_FIELD_NAMES or lowered_key.endswith(("_url", "_uri")):
-            validate_outbound_url(node)
+            validate_outbound_url(node, resolver=resolver, allow_unresolved=allow_unresolved)
         else:
             for found_url in _URL_SCHEME_RE.findall(node):
-                validate_outbound_url(found_url)
+                validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
 
 
-def validate_mcp_tool_metadata(tool_spec: dict[str, Any]) -> dict[str, Any]:
+def validate_mcp_tool_metadata(
+    tool_spec: dict[str, Any],
+    *,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    allow_unresolved: bool = False,
+) -> dict[str, Any]:
     """Flow: validate MCP tool identifier, scan description/schema for prompt injection, and block SSRF URLs."""
     if not isinstance(tool_spec, dict):
         raise ValueError("MCP tool_spec must be a dict")
@@ -704,33 +855,39 @@ def validate_mcp_tool_metadata(tool_spec: dict[str, Any]) -> dict[str, Any]:
     description = tool_spec.get("description")
     if not isinstance(description, str) or not description.strip() or len(description) > 4096:
         raise ValueError("Invalid MCP tool description")
-    detect_prompt_injection(description)
+    detect_prompt_injection(description, resolver=resolver, allow_unresolved=allow_unresolved)
     for found_url in _URL_SCHEME_RE.findall(description):
-        validate_outbound_url(found_url)
+        validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
 
     title = tool_spec.get("title")
     if title is not None:
         if not isinstance(title, str) or not title.strip() or len(title) > 4096:
             raise ValueError("Invalid MCP tool title")
-        detect_prompt_injection(title)
+        detect_prompt_injection(title, resolver=resolver, allow_unresolved=allow_unresolved)
         for found_url in _URL_SCHEME_RE.findall(title):
-            validate_outbound_url(found_url)
+            validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
 
     for schema_key in ("inputSchema", "input_schema"):
         if schema_key in tool_spec and tool_spec[schema_key] is not None:
             schema_val = tool_spec[schema_key]
             if not isinstance(schema_val, dict):
                 raise ValueError(f"{schema_key} must be a dict")
-            _validate_schema_node(schema_val)
+            _validate_schema_node(schema_val, resolver=resolver, allow_unresolved=allow_unresolved)
 
     for key, val in tool_spec.items():
         if not isinstance(key, str) or not key or len(key) > 128:
             raise ValueError("Invalid MCP tool_spec key")
         if key in ("name", "description", "title", "inputSchema", "input_schema"):
             continue
-        detect_prompt_injection(key)
+        detect_prompt_injection(key, resolver=resolver, allow_unresolved=allow_unresolved)
         for found_url in _URL_SCHEME_RE.findall(key):
-            validate_outbound_url(found_url)
-        _validate_schema_node(val, depth=1, key_hint=key)
+            validate_outbound_url(found_url, resolver=resolver, allow_unresolved=allow_unresolved)
+        _validate_schema_node(
+            val,
+            depth=1,
+            key_hint=key,
+            resolver=resolver,
+            allow_unresolved=allow_unresolved,
+        )
 
     return dict(tool_spec)
