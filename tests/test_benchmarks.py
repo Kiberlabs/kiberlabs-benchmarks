@@ -795,7 +795,7 @@ def test_runner_pragma_order_and_python311_ast_compatibility() -> None:
             if isinstance(node, ast.JoinedStr):
                 for val in node.values:
                     if isinstance(val, ast.FormattedValue):
-                        segment = ast.get_source_segment(src, val) or ""
+                        segment = ast.get_source_segment(src, val.value) or ""
                         assert "\\" not in segment, f"PEP 701 backslash in f-string expr in {py_file}: {segment}"
 
 
